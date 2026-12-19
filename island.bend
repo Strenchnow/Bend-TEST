@@ -14,11 +14,11 @@ type Quad:
 # Deterministic 2D integer hash returning a value in 0..1023.
 # Intentional u24 modular wraparound (mod 2^24) is confined to this hash.
 def hash2d(x, y, seed):
-  h = (x * 3747613) + (y * 6682653) + (seed * 1442695) + 1013904
-  h = h ^ (h >> 11)
-  h = h * 2246823
-  h = h ^ (h >> 13)
-  return h & 1023
+  h1 = (x * 3747613) + (y * 6682653) + (seed * 1442695) + 1013904
+  h2 = h1 ^ (h1 >> 11)
+  h3 = h2 * 2246823
+  h4 = h3 ^ (h3 >> 13)
+  return h4 & 1023
 
 # Safe unsigned linear interpolation in u24 without underflow or overflow.
 # Inputs: a, b in 0..1023; t in 0..scale; scale in 1..128.
@@ -119,12 +119,7 @@ def build_map(depth, seed):
     when d < depth:
       half = s >> 1
       nd = d + 1
-      node = Quad/Split {
-        nw: fork(nd, x,        y,        half),
-        ne: fork(nd, x + half, y,        half),
-        sw: fork(nd, x,        y + half, half),
-        se: fork(nd, x + half, y + half, half)
-      }
+      node = Quad/Split { nw: fork(nd, x, y, half), ne: fork(nd, x + half, y, half), sw: fork(nd, x, y + half, half), se: fork(nd, x + half, y + half, half) }
     else:
       h = island_height(x, y, size, seed)
       b = classify_biome(h)
@@ -140,17 +135,15 @@ def clone_quad(q):
       (ne1, ne2) = q.ne
       (sw1, sw2) = q.sw
       (se1, se2) = q.se
-      return (
-        Quad/Split { nw: nw1, ne: ne1, sw: sw1, se: se1 },
-        Quad/Split { nw: nw2, ne: ne2, sw: sw2, se: se2 }
-      )
+      q1 = Quad/Split { nw: nw1, ne: ne1, sw: sw1, se: se1 }
+      q2 = Quad/Split { nw: nw2, ne: ne2, sw: sw2, se: se2 }
+      return (q1, q2)
     case Quad/Pixel:
       h = q.height
       b = q.biome
-      return (
-        Quad/Pixel { height: h, biome: b },
-        Quad/Pixel { height: h, biome: b }
-      )
+      p1 = Quad/Pixel { height: h, biome: b }
+      p2 = Quad/Pixel { height: h, biome: b }
+      return (p1, p2)
 
 # Count land pixels (biomes >= 2: beach, plains/forest, rocks/mountains, snow)
 # in parallel using `fold`.
