@@ -38,7 +38,8 @@ METADATA_LINE_RE = re.compile(
 
 TOKEN_RE = re.compile(
     r"""
-    (?P<IDENT>[A-Za-z_][A-Za-z0-9_/]*)
+    (?P<LAMBDA>[λ@])
+    | (?P<IDENT>[A-Za-z_][A-Za-z0-9_/]*)
     | (?P<INT>[0-9]+)
     | (?P<LBRACE>\{)
     | (?P<RBRACE>\})
@@ -150,53 +151,108 @@ def parse_quad_iterative(stream: TokenStream) -> Any:
     """
     Iteratively parse a Quad expression without deep Python recursion.
 
+    Supports both:
+      1. Named constructors:
+         Quad/Split { nw: ..., ne: ..., sw: ..., se: ... }
+         Quad/Pixel { height: H, biome: B }
+         Quad/Solid { height: H, biome: B }
+      2. Bend 1 num-Scott lambda readback:
+         λa (a Quad/Split/tag <nw> <ne> <sw> <se>)
+         λa (a Quad/Pixel/tag <height> <biome>)
+         λa (a Quad/Solid/tag <height> <biome>)
+
     Internal representation:
       - Split node: ("S", nw, ne, sw, se)
       - Pixel node: ("P", height, biome)
       - Solid node: ("F", height, biome)
     """
     # Stack frames for pending Split nodes:
-    # each frame is [fields_dict, current_field_name_or_None]
-    stack: list[dict[str, Any]] = []
-    pending_field: list[str] = []
+    #   ("brace", fields_dict, current_field_name)
+    #   ("scott", children_list)
+    stack: list[list[Any]] = []
 
     def consume_value(node: Any) -> Any:
-        nonlocal stack, pending_field
         while True:
             if not stack:
                 return node
             frame = stack[-1]
-            key = pending_field.pop()
-            frame[key] = node
+            kind = frame[0]
+            if kind == "scott":
+                children: list[Any] = frame[1]
+                children.append(node)
+                if len(children) < 4:
+                    return None
+                stream.expect("RPAREN")
+                stack.pop()
+                node = ("S", children[0], children[1], children[2], children[3])
+                continue
+
+            # Named brace Split frame
+            fields_dict: dict[str, Any] = frame[1]
+            key: str = frame[2]
+            fields_dict[key] = node
 
             if stream.peek()[0] == "COMMA":
                 stream.next()
             if stream.peek()[0] == "RBRACE":
                 stream.next()
-                completed = stack.pop()
+                stack.pop()
                 for req in ("nw", "ne", "sw", "se"):
-                    if req not in completed:
+                    if req not in fields_dict:
                         raise ValueError(
                             f"Quad/Split missing required quadrant '{req}'"
                         )
                 node = (
                     "S",
-                    completed["nw"],
-                    completed["ne"],
-                    completed["sw"],
-                    completed["se"],
+                    fields_dict["nw"],
+                    fields_dict["ne"],
+                    fields_dict["sw"],
+                    fields_dict["se"],
                 )
                 continue
-            # More fields in this Split
             next_key = stream.expect("IDENT")
             if next_key not in ("nw", "ne", "sw", "se"):
                 raise ValueError(f"Unexpected Quad/Split field {next_key!r}")
             stream.expect("COLON")
-            pending_field.append(next_key)
+            frame[2] = next_key
             return None
 
     while True:
         tok_kind, tok_val = stream.peek()
+        if tok_kind == "LAMBDA":
+            # Num-Scott lambda readback: λv (v Quad/<Ctor>/tag ...)
+            stream.next()
+            binder = stream.expect("IDENT")
+            stream.expect("LPAREN")
+            applied = stream.expect("IDENT")
+            if applied != binder:
+                raise ValueError(
+                    f"Expected lambda binder {binder!r} in application, got {applied!r}"
+                )
+            tag = stream.expect("IDENT")
+            if tag in ("Quad/Split/tag", "Split/tag"):
+                stack.append(["scott", []])
+                continue
+            if tag in ("Quad/Pixel/tag", "Pixel/tag"):
+                h = int(stream.expect("INT"))
+                b = int(stream.expect("INT"))
+                stream.expect("RPAREN")
+                h, b = _decode_leaf_fields({"height": h, "biome": b})
+                finished = consume_value(("P", h, b))
+                if finished is not None:
+                    return finished
+                continue
+            if tag in ("Quad/Solid/tag", "Solid/tag"):
+                h = int(stream.expect("INT"))
+                b = int(stream.expect("INT"))
+                stream.expect("RPAREN")
+                h, b = _decode_leaf_fields({"height": h, "biome": b})
+                finished = consume_value(("F", h, b))
+                if finished is not None:
+                    return finished
+                continue
+            raise ValueError(f"Unknown num-Scott Quad tag {tag!r}")
+
         if tok_kind == "INT":
             # Support packed u24 leaf (height * 8 + biome) as fallback
             packed = int(stream.next()[1])
@@ -220,8 +276,7 @@ def parse_quad_iterative(stream: TokenStream) -> Any:
             if first_key not in ("nw", "ne", "sw", "se"):
                 raise ValueError(f"Unexpected Quad/Split field {first_key!r}")
             stream.expect("COLON")
-            stack.append({})
-            pending_field.append(first_key)
+            stack.append(["brace", {}, first_key])
             continue
 
         if ctor in ("Quad/Pixel", "Pixel"):
@@ -248,7 +303,8 @@ def parse_bend_output(raw_text: str) -> tuple[int | None, int | None, Any]:
     Parse Bend output into (depth_or_None, land_count_or_None, quad_tree).
 
     Supports:
-      - (depth, land_count, Quad/...)
+      - (depth, (land_count, Quad/...))  [Bend 1 right-nested tuple]
+      - (depth, land_count, Quad/...)    [flat 3-tuple]
       - (depth, Quad/...)
       - Quad/...
     """
@@ -259,12 +315,20 @@ def parse_bend_output(raw_text: str) -> tuple[int | None, int | None, Any]:
     stream = TokenStream(cleaned)
     depth: int | None = None
     land_count: int | None = None
+    nested_pair = False
 
     if stream.peek()[0] == "LPAREN":
         stream.next()
         first = int(stream.expect("INT"))
         stream.expect("COMMA")
-        if stream.peek()[0] == "INT":
+        if stream.peek()[0] == "LPAREN":
+            # Right-nested Bend 1 tuple: (depth, (land_count, tree))
+            stream.next()
+            depth = first
+            land_count = int(stream.expect("INT"))
+            stream.expect("COMMA")
+            nested_pair = True
+        elif stream.peek()[0] == "INT":
             second = int(stream.next()[1])
             stream.expect("COMMA")
             depth = first
@@ -272,6 +336,8 @@ def parse_bend_output(raw_text: str) -> tuple[int | None, int | None, Any]:
         else:
             depth = first
         tree = parse_quad_iterative(stream)
+        if nested_pair:
+            stream.expect("RPAREN")
         stream.expect("RPAREN")
     else:
         tree = parse_quad_iterative(stream)

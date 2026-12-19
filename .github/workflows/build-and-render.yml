@@ -141,8 +141,13 @@ jobs:
           python3 render_map.py --demo --out demo.png
 
       - name: Render map.txt to PNG and collect statistics
+        shell: bash
         run: |
+          set -euo pipefail
           python3 render_map.py map.txt --out map.png --heightmap heightmap.png --scale 2 | tee stats.txt
+          test -s map.png
+          test -s heightmap.png
+          test -s stats.txt
           {
             echo "## Bend Island Map Statistics"
             echo ""
