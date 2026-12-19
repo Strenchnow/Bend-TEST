@@ -1,0 +1,17 @@
+# Python virtual environment & caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# macOS metadata
+.DS_Store
+
+# Large intermediate Bend dumps & build outputs
+map.txt
+island.c
+island_bin
+demo.png
+target/
+*.o
+*.out

@@ -1,0 +1,164 @@
+name: Build and Render Bend Island
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      backend:
+        description: "Bend execution backend"
+        required: true
+        default: "run-c"
+        type: choice
+        options:
+          - run-c
+          - run-rs
+          - run
+      depth:
+        description: "Quadtree depth (6=64x64, 7=128x128, 8=256x256, 9=512x512)"
+        required: true
+        default: "8"
+        type: choice
+        options:
+          - "6"
+          - "7"
+          - "8"
+          - "9"
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Ensure C compiler (gcc / build-essential)
+        run: |
+          if ! command -v gcc >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y build-essential
+          fi
+          gcc --version
+
+      - name: Cache Cargo binaries and registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/hvm
+            ~/.cargo/bin/bend
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-bend-hvm-v1-${{ hashFiles('island.bend') }}
+          restore-keys: |
+            ${{ runner.os }}-bend-hvm-v1-
+
+      - name: Install hvm and bend-lang
+        run: |
+          if ! command -v hvm >/dev/null 2>&1; then
+            cargo install hvm
+          fi
+          if ! command -v bend >/dev/null 2>&1; then
+            cargo install bend-lang
+          fi
+          echo "=== bend --version ==="
+          bend --version
+          echo "=== bend --help ==="
+          bend --help
+
+      - name: Apply optional depth override (workflow_dispatch)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.depth != '' }}
+        run: |
+          sed -i "s/^  depth = [0-9]\+/  depth = ${{ inputs.depth }}/" island.bend
+          grep -n "depth =" island.bend
+
+      - name: Type/syntax check island.bend
+        run: bend check island.bend
+
+      - name: Compile to C with bend gen-c (best-effort)
+        id: compile_c
+        run: |
+          set +e
+          bend gen-c island.bend > island.c
+          GEN_STATUS=$?
+          if [ $GEN_STATUS -eq 0 ] && [ -s island.c ]; then
+            echo "Generated island.c ($(wc -c < island.c) bytes)"
+            gcc -O2 -pthread island.c -o island_bin -lm 2>&1
+            GCC_STATUS=$?
+            if [ $GCC_STATUS -eq 0 ] && [ -x island_bin ]; then
+              echo "Compiled island_bin successfully"
+              echo "compiled=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "::notice::gcc compilation of island.c exited with code $GCC_STATUS; continuing with bend run."
+              echo "compiled=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "::notice::bend gen-c exited with code $GEN_STATUS; continuing with bend run."
+            rm -f island.c
+            echo "compiled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run island.bend and capture map.txt
+        timeout-minutes: 10
+        run: |
+          BACKEND="${{ inputs.backend || 'run-c' }}"
+          echo "Running Bend with backend: $BACKEND"
+          if bend "$BACKEND" island.bend > map.txt; then
+            echo "Completed with bend $BACKEND"
+          else
+            echo "::warning::bend $BACKEND failed; falling back to bend run-rs / bend run"
+            if bend run-rs island.bend > map.txt; then
+              echo "Completed with bend run-rs"
+            else
+              bend run island.bend > map.txt
+              echo "Completed with bend run"
+            fi
+          fi
+          ls -lh map.txt
+          head -c 200 map.txt
+          echo ""
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Self-test render_map.py (--demo)
+        run: |
+          python3 -m py_compile render_map.py
+          python3 render_map.py --demo --out demo.png
+
+      - name: Render map.txt to PNG and collect statistics
+        run: |
+          python3 render_map.py map.txt --out map.png --heightmap heightmap.png --scale 2 | tee stats.txt
+          {
+            echo "## Bend Island Map Statistics"
+            echo ""
+            echo '```text'
+            cat stats.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bend-island-artifacts
+          path: |
+            map.png
+            heightmap.png
+            stats.txt
+            island.c
+            island_bin
+          if-no-files-found: warn
